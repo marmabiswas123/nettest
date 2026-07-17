@@ -6,10 +6,19 @@ encrypted transport.
 
 ## Current status
 
-The repository is at implementation milestone 1: repository structure. No
-build system, configuration loader, runtime modules, scripts, or tests have
-been implemented yet. Those artifacts are intentionally deferred to their
-respective milestones.
+The repository is at implementation milestone 2: build system. Cargo defines
+one compilable `net-gateway` executable target, but it deliberately has no
+runtime behavior, configuration loader, dependencies, scripts, or tests yet.
+Those artifacts are deferred to their respective milestones.
+
+## Build
+
+Use a stable Rust toolchain with Cargo to build or validate the executable:
+
+```sh
+cargo build
+cargo test
+```
 
 ## Architecture
 
@@ -34,7 +43,14 @@ the documentation entry point without duplicating the source of truth.
 - The current workspace is the logical `/net-gateway` repository root named
   in the architecture; no nested project directory is created.
 - The user-specified implementation order controls when end-state files are
-  introduced. In particular, `Cargo.toml`, `config/default.toml`, Rust module
-  files, and executable scripts are deferred until their assigned milestones.
+  introduced. `Cargo.toml` and the binary entry point belong to the build
+  system; `config/default.toml`, runtime module files, and executable scripts
+  remain deferred until their assigned milestones.
+- The build uses Rust edition 2021. The architecture specifies Rust and Cargo
+  but does not prescribe an edition, so this broadly supported edition is the
+  explicit compatibility baseline.
+- The `net-gateway` executable is explicitly mapped to the architecture's
+  `src/bin/net_gateway.rs` filename, rather than relying on Cargo's inferred
+  underscore-based binary name.
 - `.gitkeep` files preserve otherwise-empty architecture directories and will
   be removed as those directories receive their specified contents.

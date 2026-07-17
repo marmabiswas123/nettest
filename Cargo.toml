@@ -1,0 +1,9 @@
+[package]
+name = "net-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "Linux desktop gateway with a local proxy and companion transport"
+
+[[bin]]
+name = "net-gateway"
+path = "src/bin/net_gateway.rs"
