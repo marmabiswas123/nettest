@@ -1,0 +1,784 @@
+Optimized tool selection## Architecture Overview
+
+The Linux desktop client is a modular, asynchronous gateway that accepts local proxy traffic and forwards it to a remote companion over a single encrypted transport. The design separates:
+
+- `Proxy Server` — local SOCKS5/HTTP CONNECT ingress
+- `Session Manager` — logical stream multiplexing
+- `Connection Manager` — one persistent transport to companion
+- `Protocol Layer` — binary framed protocol with versioning
+- `Encryption Layer` — authenticated, replay-resistant channel
+- `DNS Handling` — pluggable local/remote resolution
+- `Configuration`, `Logging`, `Testing`
+
+The transport backend is abstracted so the proxy layer does not depend on TCP vs QUIC or companion protocol implementation.
+
+---
+
+## 1. Overall Architecture Diagram
+
+```
++-------------------------------------------------------------+
+| Linux Desktop Client                                        |
+|                                                             |
+|  +----------------+   +----------------+   +---------------+ |
+|  | Proxy Server   |-->| Session Manager|-->| Connection    | |
+|  | (SOCKS5/HTTP)  |   | (stream map)   |   | Manager       | |
+|  +----------------+   +----------------+   +---------------+ |
+|                             |                          |     |
+|                             v                          v     |
+|                     +----------------+        +----------------+ |
+|                     | Protocol Layer |        | Encryption     | |
+|                     | (framing/types)|        | Layer          | |
+|                     +----------------+        +----------------+ |
+|                             |                          |     |
+|                             +-------+--------+---------+     |
+|                                     |                      |
+|                            +----------------------+       |
+|                            | Transport Backend    |       |
+|                            | (TCP / QUIC / future)|       |
+|                            +----------------------+       |
+|                                     |                      |
+|   +--------------------------+      v                      |
+|   | Configuration / Logging  |<----------------------------+
+|   +--------------------------+                             |
++-------------------------------------------------------------+
+```
+
+---
+
+## 2. Module Dependency Graph
+
+```
+Proxy Server
+  └─> Session Manager
+         └─> Protocol Layer
+                └─> Encryption Layer
+                       └─> Transport Backend
+                              └─> OS event loop / async runtime
+```
+
+Additional cross-cutting modules:
+- `Configuration` → consumed by all modules
+- `Logging` → consumed by all modules
+- `Metrics` → consumed by all modules
+- `Tests` → exercise each module independently
+
+---
+
+## 3. Communication Flow Diagrams
+
+### 3.1 Local Application → Proxy → Companion
+
+```
+[App] -> SOCKS5 CONNECT -> [Proxy Server]
+[Proxy Server] -> create local session -> [Session Manager]
+[Session Manager] -> OPEN_STREAM packet -> [Protocol Layer]
+[Protocol Layer] -> encrypt + frame -> [Connection Manager]
+[Connection Manager] -> send over TCP/QUIC -> [Companion]
+```
+
+### 3.2 Data Path
+
+```
+[App] <-> [Proxy Server]
+           [Proxy Server] <-> [Session Manager]
+                         [Session Manager] <-> [Connection Manager]
+                                       [Connection Manager] <-> [Companion]
+```
+
+### 3.3 Heartbeat / Control
+
+```
+[Connection Manager] -- PING --> [Companion]
+[Companion] -- PONG --> [Connection Manager]
+```
+
+---
+
+## 4. State Machines
+
+### 4.1 Connection Manager State Machine
+
+- `INIT`
+- `CONNECTING`
+- `AUTHENTICATING`
+- `ESTABLISHED`
+- `RECOVERING`
+- `CLOSED`
+
+Transitions:
+- `INIT -> CONNECTING` on start
+- `CONNECTING -> AUTHENTICATING` on socket established
+- `AUTHENTICATING -> ESTABLISHED` on handshake success
+- `ESTABLISHED -> RECOVERING` on connection failure
+- `RECOVERING -> CONNECTING` after backoff
+- `ESTABLISHED -> CLOSED` on shutdown
+
+### 4.2 Session Lifecycle State Machine
+
+- `NEW`
+- `OPEN`
+- `DATA_TRANSFER`
+- `LOCAL_CLOSED`
+- `REMOTE_CLOSED`
+- `CLOSED`
+
+Transitions:
+- `NEW -> OPEN` on SOCKS CONNECT accepted
+- `OPEN -> DATA_TRANSFER` on first stream data
+- `DATA_TRANSFER -> LOCAL_CLOSED` on local socket close
+- `DATA_TRANSFER -> REMOTE_CLOSED` on remote CLOSE/RESET
+- `LOCAL_CLOSED + REMOTE_CLOSED -> CLOSED`
+
+### 4.3 Proxy Command Processing
+
+- `AWAIT_REQUEST`
+- `PARSE_REQUEST`
+- `RESOLVE_DESTINATION`
+- `ALLOCATE_SESSION`
+- `FORWARD_DATA`
+- `TERMINATE_SESSION`
+
+---
+
+## 5. Binary Protocol Specification
+
+### 5.1 General Framing
+
+Each packet is:
+
+- `magic` (4 bytes) — fixed sync marker
+- `version` (1 byte)
+- `flags` (1 byte)
+- `type` (1 byte)
+- `reserved` (1 byte)
+- `stream_id` (4 bytes, big-endian)
+- `payload_length` (4 bytes, big-endian)
+- `checksum`/`auth_tag` (optional length dependent on crypto)
+- `payload` (variable)
+
+Minimum header: 16 bytes before auth tag.
+
+### 5.2 Packet Header Fields
+
+- `magic`: `0x4E 0x54 0x47 0x57` ("NTGW")
+- `version`: protocol version, start at `0x01`
+- `flags`:
+  - bit 0: `COMPRESSED`
+  - bit 1: `URGENT`
+  - bit 2: `ACK_REQUIRED`
+  - bits 3-7: reserved
+- `type`: packet type enum
+- `stream_id`: logical stream identifier
+- `payload_length`: size of payload after header
+- `auth_tag`: computed by encryption layer
+
+### 5.3 Packet Types
+
+- `0x01` `AUTH_REQUEST`
+- `0x02` `AUTH_RESPONSE`
+- `0x10` `OPEN_STREAM`
+- `0x11` `STREAM_DATA`
+- `0x12` `STREAM_CLOSE`
+- `0x13` `STREAM_RESET`
+- `0x20` `DNS_REQUEST`
+- `0x21` `DNS_RESPONSE`
+- `0x30` `PING`
+- `0x31` `PONG`
+- `0x40` `VERSION_NEGOTIATE`
+- `0x50` `ERROR`
+- `0x60` `METRICS`
+- `0x70` `HEARTBEAT`
+
+### 5.4 Stream Identifiers
+
+- `stream_id` is 32-bit unsigned
+- local client allocates odd IDs, companion allocates even IDs
+- `0` reserved for control messages
+- supports up to 4 billion logical streams
+- allows mapping to local SOCKS channels
+
+### 5.5 Compression Support
+
+- Controlled at packet level using `COMPRESSED` flag
+- Payload compression algorithm negotiated in handshake
+- Candidate algorithms: `gzip`, `zstd`, `brotli`
+- Use only for large payloads and when companion supports it
+- Compression disabled by default for small packets
+
+### 5.6 Extensibility
+
+- `version` field enables backward-compatible negotiation
+- `type` space is sparse, so new packet types can be added
+- unknown packet types are ignored or provoke `ERROR`
+- `flags` reserved bits allow future control semantics
+- `reserved` header byte can carry extension metadata later
+
+### 5.7 Protocol Versioning
+
+- Initial version `1`
+- Handshake includes `VERSION_NEGOTIATE`
+- Both sides advertise supported versions
+- Client can fallback to older version if supported
+- Incompatible version triggers clean `ERROR`
+
+---
+
+## 6. Module Design
+
+### 6.1 Proxy Server
+
+Responsibilities:
+- Listen on local socket(s) defined by config
+- Accept multiple simultaneous clients
+- Parse SOCKS5 handshake and requests
+- Support `CONNECT`, `BIND` optional later
+- Support DNS requests via `SOCKS5_ADDRESS_TYPE_DOMAIN`
+- Support IPv4, IPv6, domain hostnames
+- Optionally support `HTTP CONNECT` via separate listener or same port
+
+Design:
+- `ProxyServer` interface
+- `Socks5Handler` component
+- `HttpConnectHandler` optional
+- `Connection` object per local client
+- Async read/write using event-driven I/O
+- Validate and authorize local apps if needed
+- Hand off destination info to `Session Manager`
+
+### 6.2 Connection Manager
+
+Responsibilities:
+- Maintain one persistent companion connection
+- Reconnect with exponential backoff
+- Perform authentication handshake
+- Negotiate protocol version
+- Send periodic heartbeat
+- Manage keepalive
+
+Design:
+- `ConnectionManager` state machine
+- `TransportBackend` abstraction
+- `ConnectionEvent` events: `Connected`, `Disconnected`, `Authenticated`, `Error`
+- `RetryPolicy` configurable
+- `HeartbeatTimer` sends `PING`
+- Detect idle and send keepalive frames
+- Expose `send(packet)` and `receive()` async APIs
+
+### 6.3 Session Manager
+
+Responsibilities:
+- Map each local SOCKS connection to a remote logical stream
+- Manage multiplexed streams on one transport
+- Reassemble and dispatch `STREAM_DATA`
+- Handle `OPEN_STREAM`, `STREAM_CLOSE`, `STREAM_RESET`
+- Track per-stream state and timeouts
+
+Design:
+- `SessionManager` holds `Session` objects keyed by `stream_id`
+- `Session` contains:
+  - local socket handle
+  - remote stream state
+  - buffers
+  - timeouts
+- `StreamAllocator` reserves stream IDs
+- Support `max_concurrent_streams`
+- On local close, send `STREAM_CLOSE`
+- On remote close, tear down local connection
+- Handle partial writes and backpressure
+
+### 6.4 Protocol Layer
+
+Responsibilities:
+- Serialize/deserialize framed packets
+- Validate header fields
+- Dispatch packet types to appropriate handlers
+- Support packet compression
+- Expose wire format independent of transport
+
+Design:
+- `PacketCodec`
+- `Packet` enum / struct definitions
+- `ProtocolHandler` for control path
+- `FrameParser` for streaming input
+- `PacketDispatcher` to route by `type`
+
+---
+
+## 7. Encryption Layer
+
+Plan:
+- Use existing libraries only
+- No custom crypto primitives
+
+Components:
+- `CryptoProvider` interface
+- `HandshakeManager`
+- `SessionKeyManager`
+- `PacketAuthenticator`
+
+### 7.1 Key Exchange
+
+Recommended:
+- `Noise` protocol with `X25519`
+- Use existing implementation like `snow` or `rustls`/`ring`
+- Handshake performed during connection setup
+- Obtain `shared secret` and derive keys
+
+### 7.2 Session Keys
+
+- Derive separate keys for:
+  - encryption
+  - authentication
+  - optional compression salt
+- Use `HKDF` with distinct context strings
+- Keys rotate periodically or per connection
+
+### 7.3 Packet Authentication
+
+- Use AEAD (e.g. `AES-256-GCM`, `ChaCha20-Poly1305`)
+- Include packet sequence number / nonce
+- Validate auth tag before processing
+
+### 7.4 Replay Protection
+
+- Include monotonic `packet_sequence` in header or AEAD nonce
+- Keep receive window
+- Reject duplicates and out-of-window packets
+- Use separate send/receive sequence spaces
+
+### 7.5 Key Rotation
+
+- Rotate session keys on:
+  - time interval
+  - bytes transferred threshold
+  - explicit command
+- Negotiated in handshake or dedicated control message
+- Re-key without interrupting active streams if possible
+
+---
+
+## 8. DNS Handling
+
+### Options
+
+- Local resolution
+- Remote resolution
+- DNS over HTTPS (DoH)
+- DNS over TLS (DoT)
+
+### Tradeoffs
+
+- `Local resolution`
+  - Pros: works offline for LAN, low latency for IP-only apps
+  - Cons: leaks hostname resolution locally, inconsistent with remote network
+- `Remote resolution`
+  - Pros: keeps DNS in companion network, best for remote/private DNS
+  - Cons: requires companion support, can add latency
+- `DNS over HTTPS/TLS`
+  - Pros: privacy, secure DNS, not dependent on local resolver
+  - Cons: requires additional dependencies and configuration
+- `Mixed mode`
+  - Default local for IP destinations
+  - Remote for domain names
+  - Configurable per route or policy
+
+### Recommended Strategy
+
+- Primary: `REMOTE_DNS` for domain names
+- Fallback: `LOCAL_DNS` if companion unavailable
+- Optional: `DoH`/`DoT` for local DNS resolution in privacy mode
+- Expose `dns.mode` config:
+  - `remote`
+  - `local`
+  - `hybrid`
+  - `auto`
+
+---
+
+## 9. Reliability
+
+### Acknowledgements
+
+- Use ACK semantics for:
+  - connection handshake
+  - control frames
+  - optional data frames if transport is unreliable
+- On QUIC, rely on transport acknowledgements
+- On TCP, implement higher-layer ACK for stream control
+
+### Retransmission
+
+- If using TCP, retransmission is transport-handled
+- If using QUIC, transport handles reliability
+- For logical stream control, retransmit:
+  - control frames
+  - `OPEN_STREAM`
+  - `STREAM_CLOSE`
+  - `DNS_REQUEST`
+- Use idempotent sequence numbers and timeouts
+
+### Timeout Handling
+
+- Per-stream idle timeout
+- Connect/reconnect timeout
+- Handshake timeout
+- Request/response timeout
+- Configurable values in file
+
+### Connection Recovery
+
+- Detect disconnect quickly
+- Pause inflight streams
+- Reconnect with backoff
+- Resend pending control frames after restore
+- Fail local sessions if recovery exceeds threshold
+
+### Stream Recovery
+
+- If transport reconnects:
+  - re-establish only active streams if protocol supports it
+  - otherwise close and require local client to reopen
+- Prefer a simple model:
+  - fail active streams on connection loss
+  - avoid complex stream state transfer on first phase
+- Later add stream resumption with `SESSION_RESUME` control packet
+
+---
+
+## 10. Performance
+
+### Async Runtime
+
+- Use an async runtime with strong Linux support
+- Prefer `tokio` if Rust
+- Alternative: `async-std` or `smol` if lighter
+- Avoid blocking operations in core path
+
+### I/O Model
+
+- Use `epoll` via runtime
+- Consider `io_uring` for high throughput if available
+- Abstract OS event loop under `transport` layer
+
+### Zero-copy Opportunities
+
+- Use `bytes::Bytes` or equivalent zero-copy buffers
+- Avoid repeated memory copies between proxy and transport
+- Use `Slice`/`Span` types for packet assembly
+
+### Buffering Strategy
+
+- Per-stream buffers sized for MTU or 16KB
+- Write coalescing for multiple small writes
+- Read buffering enough for expected packet sizes
+- Limit total buffered bytes per client to avoid OOM
+
+### Batching
+
+- Batch `STREAM_DATA` frames where possible
+- Allow application of `ACK_REQUIRED` on aggregated frames
+- Use `writev`/`sendmsg` style if supported
+
+### Memory Pools
+
+- Use a pool for `Packet` objects / buffers
+- Reuse session buffers
+- Avoid heap allocs in hot path when possible
+
+---
+
+## 11. Configuration
+
+Support config file plus CLI override:
+
+- `companion.address`
+- `companion.port`
+- `local.proxy_port`
+- `local.bind_address`
+- `auth.mode`
+- `auth.credentials`
+- `protocol.version`
+- `transport.backend`
+- `dns.mode`
+- `logging.level`
+- `logging.format`
+- `metrics.enabled`
+- `timeouts`
+- `reconnect.backoff`
+
+Configuration file formats:
+- TOML preferred for readability
+- JSON or YAML optional
+- `~/.config/net-gateway/config.toml`
+
+Example schema:
+- `proxy.listen = "127.0.0.1:1080"`
+- `companion.endpoint = "remote-host:443"`
+- `auth.token = "..."`
+
+---
+
+## 12. Logging
+
+Plan:
+
+- Structured logging using JSON or key-value output
+- Log levels: `error`, `warn`, `info`, `debug`, `trace`
+- `debug` mode for detailed control messages
+- `packet tracing` optional with sample rate
+- `metrics` emission via Prometheus or statsd optional
+
+Key log categories:
+- `proxy.connection`
+- `session.lifecycle`
+- `transport.connection`
+- `protocol.control`
+- `encryption.handshake`
+- `dns.resolution`
+
+Prefer existing logging library:
+- Rust: `tracing`, `tracing-subscriber`
+
+---
+
+## 13. Testing
+
+### Unit Tests
+
+- `Proxy Server` request parsing
+- `Session Manager` stream mapping
+- `Protocol Layer` frame serialization/deserialization
+- `Encryption Layer` handshake state machine
+- `Configuration parser`
+
+### Integration Tests
+
+- End-to-end local proxy → session → transport
+- Local SOCKS5 client against the gateway
+- Simulated companion backend
+- Reconnect and heartbeat scenarios
+
+### Protocol Tests
+
+- Packet fuzzing for invalid/unknown packet types
+- Version negotiation behavior
+- Compression flag handling
+- Stream open/close semantics
+
+### Fuzz Testing
+
+- Fuzz `PacketCodec` and frame parser
+- Fuzz SOCKS5 command handling
+- Use existing fuzzing tools
+
+### Load Testing
+
+- Concurrent stream load
+- Large file transfer through multiple streams
+- Measure latency and throughput
+- Stress test reconnection and idle cleanup
+
+---
+
+## 14. Future Companion API
+
+Define request/response message types the companion must support.
+
+### Control Messages
+
+- `AUTH_REQUEST`
+- `AUTH_RESPONSE`
+- `VERSION_NEGOTIATE`
+- `PING`
+- `PONG`
+- `ERROR`
+
+### Stream Messages
+
+- `OPEN_STREAM`
+  - payload: destination metadata (`address_type`, `address`, `port`, `dns_mode`)
+- `STREAM_DATA`
+  - payload: bytes
+- `STREAM_CLOSE`
+  - payload: none
+- `STREAM_RESET`
+  - payload: error code
+
+### DNS Messages
+
+- `DNS_REQUEST`
+  - payload: domain name + record type
+- `DNS_RESPONSE`
+  - payload: resolved IP addresses or failure code
+
+### Future Extensions
+
+- `SESSION_RESUME`
+- `TLS_NEGOTIATE`
+- `METADATA`
+- `ROUTE_UPDATE`
+- `PROXY_STATS`
+
+The companion should:
+- open remote TCP/UDP connections on request
+- return data on `STREAM_DATA`
+- close streams and propagate errors
+- resolve DNS when requested
+- reply to heartbeat and version negotiation
+- authenticate and enforce session integrity
+- support future packet types without breaking known types
+
+---
+
+## 15. Language Recommendation
+
+### Recommended: `Rust`
+
+Reasons:
+- Strong async ecosystem: `tokio`, `quinn`
+- Memory safety without GC
+- Excellent binary protocol support with `bytes`
+- Strong package and dependency management
+- Good cryptography library interoperability
+- Well-suited for networked, performance-sensitive Linux clients
+
+### Comparison
+
+- `Rust`
+  - Pros: safety, async, performance, ecosystem, maintainability
+  - Cons: steeper learning curve
+- `Go`
+  - Pros: fast development, good networking, simple concurrency
+  - Cons: weaker low-level control, GC overhead, less fine-grained async
+- `C++`
+  - Pros: highest performance, mature libraries
+  - Cons: high maintenance cost, memory-safety risk, slower iteration
+- `Zig`
+  - Pros: manual control, emerging performance
+  - Cons: smaller ecosystem, fewer mature async/crypto libraries
+
+---
+
+## 16. Suggested Repository Structure
+
+```
+/net-gateway
+├── Cargo.toml
+├── README.md
+├── config
+│   └── default.toml
+├── docs
+│   ├── architecture.md
+│   ├── protocol.md
+│   └── deployment.md
+├── proto
+│   └── packets.md
+├── scripts
+│   ├── benchmark.sh
+│   └── test_env.sh
+├── src
+│   ├── bin
+│   │   └── net_gateway.rs
+│   ├── config.rs
+│   ├── proxy.rs
+│   ├── session.rs
+│   ├── transport.rs
+│   ├── protocol.rs
+│   ├── crypto.rs
+│   ├── dns.rs
+│   ├── logging.rs
+│   ├── metrics.rs
+│   └── error.rs
+├── tests
+│   ├── unit
+│   ├── integration
+│   └── fuzz
+└── benches
+```
+
+If using Go, analogous structure with `cmd/`, `pkg/`, `internal/`.
+
+---
+
+## 17. Recommended Third-Party Libraries
+
+### Rust
+
+- Async runtime: `tokio`
+- QUIC: `quinn`
+- Bytes/buffering: `bytes`
+- Logging/tracing: `tracing`, `tracing-subscriber`
+- Config parsing: `config`, `serde`, `toml`
+- Crypto/handshake: `snow`, `ring`, `rustls`
+- SOCKS5 helper: `tokio-socks` or custom parser
+- DNS resolver: `trust-dns-resolver`
+- Metrics: `prometheus`, `opentelemetry`
+- Testing: `tokio-test`, `proptest`, `cargo-fuzz`
+
+### Optional
+
+- `zstd` or `snap` for compression
+- `serde_json` for structured log output
+
+---
+
+## 18. Development Milestones
+
+1. `M1` — Architecture and protocol spec
+2. `M2` — Core proxy server (SOCKS5 CONNECT + IPv4/IPv6/domain)
+3. `M3` — Transport abstraction + TCP backend
+4. `M4` — Session manager and stream multiplexing
+5. `M5` — Protocol framing + packet codec
+6. `M6` — Encryption handshake + AEAD
+7. `M7` — Connection manager with reconnect/heartbeat
+8. `M8` — DNS handling strategy and config
+9. `M9` — Logging, metrics, config file support
+10. `M10` — Integration tests and load benchmarks
+11. `M11` — Document public protocol and companion API
+
+---
+
+## 19. Risks and Mitigations
+
+- Risk: `cryptography errors`
+  - Mitigation: use battle-tested libraries only; avoid custom crypto
+- Risk: `protocol incompatibility`
+  - Mitigation: version negotiation + reserved header fields
+- Risk: `resource exhaustion from many streams`
+  - Mitigation: enforce limits, per-stream backpressure, connection quotas
+- Risk: `local proxy compatibility issues`
+  - Mitigation: validate with real SOCKS5 clients and optional HTTP CONNECT
+- Risk: `companion absent`
+  - Mitigation: simulate companion in tests; design backend interface with stubs
+- Risk: `performance regressions`
+  - Mitigation: benchmark early, use asynchronous event loop and pooling
+
+---
+
+## 20. Future Improvements
+
+- Add `UDP ASSOCIATE` support for UDP proxying
+- Implement `HTTP CONNECT` fully
+- Add `session resumption` for reconnect
+- Add `per-stream QoS / bandwidth shaping`
+- Support `multiple companion endpoints` and failover
+- Add `TLS tunnel` mode and stronger identity
+- Add `policy-based DNS / routing`
+- Add companion-side plugin architecture
+- Add user-space packet capture / diagnostics UI
+
+---
+
+## Summary
+
+This design gives a Linux desktop gateway that is:
+
+- modular and testable
+- asynchronous and event-driven
+- built on a pluggable transport backend
+- ready for future companion integration
+- designed around a versioned binary protocol with stream multiplexing
+- architected for high concurrency and maintainability
+
+If you want, I can next convert this into a formal `docs/architecture.md` and a set of interface definitions for implementation.
