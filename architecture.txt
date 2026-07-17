@@ -490,32 +490,242 @@ Recommended:
 
 ## 11. Configuration
 
-Support config file plus CLI override:
+This design requires a single canonical configuration contract. The example keys in the previous draft were inconsistent with the declared schema, so this section now defines the authoritative TOML schema and CLI override semantics.
 
-- `companion.address`
-- `companion.port`
-- `local.proxy_port`
-- `local.bind_address`
-- `auth.mode`
-- `auth.credentials`
-- `protocol.version`
-- `transport.backend`
-- `dns.mode`
-- `logging.level`
-- `logging.format`
-- `metrics.enabled`
-- `timeouts`
-- `reconnect.backoff`
+### 11.1 Canonical TOML Schema
 
-Configuration file formats:
-- TOML preferred for readability
-- JSON or YAML optional
+Use the following keys in `~/.config/net-gateway/config.toml`.
+
+```toml
+[proxy]
+listen_address = "127.0.0.1"
+listen_port = 1080
+http_connect_enabled = false
+max_clients = 128
+
+[companion]
+address = "remote-host"
+port = 443
+transport = "tcp" # tcp | quic
+
+[auth]
+mode = "token" # none | token | cert
+token = "your-token-here"
+cert_path = ""
+key_path = ""
+
+[protocol]
+version = 1
+compression = "none" # none | zstd | gzip
+max_concurrent_streams = 1024
+
+[dns]
+mode = "remote" # remote | local | hybrid | auto
+remote_provider = ""
+
+[connection]
+heartbeat_interval_ms = 30000
+keepalive_interval_ms = 30000
+connect_timeout_ms = 10000
+reconnect_base_ms = 500
+reconnect_max_ms = 30000
+
+[logging]
+level = "info" # error | warn | info | debug | trace
+format = "plain" # plain | json
+packet_trace = false
+
+[metrics]
+enabled = false
+bind_address = "127.0.0.1"
+bind_port = 9090
+```
+
+### 11.1.1 Configuration Contract
+
+Implementations should map the canonical schema to a typed configuration contract. This contract is the source of truth for code, validation, defaults, and CLI binding.
+
+#### Rust contract example
+
+```rust
+#[derive(Deserialize, Debug)]
+pub struct Config {
+    pub proxy: ProxyConfig,
+    pub companion: CompanionConfig,
+    pub auth: AuthConfig,
+    pub protocol: ProtocolConfig,
+    pub dns: DnsConfig,
+    pub connection: ConnectionConfig,
+    pub logging: LoggingConfig,
+    pub metrics: MetricsConfig,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ProxyConfig {
+    pub listen_address: String,
+    pub listen_port: u16,
+    pub http_connect_enabled: bool,
+    pub max_clients: usize,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct CompanionConfig {
+    pub address: String,
+    pub port: u16,
+    pub transport: String,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct AuthConfig {
+    pub mode: String,
+    pub token: Option<String>,
+    pub cert_path: Option<String>,
+    pub key_path: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ProtocolConfig {
+    pub version: u8,
+    pub compression: String,
+    pub max_concurrent_streams: usize,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct DnsConfig {
+    pub mode: String,
+    pub remote_provider: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ConnectionConfig {
+    pub heartbeat_interval_ms: u64,
+    pub keepalive_interval_ms: u64,
+    pub connect_timeout_ms: u64,
+    pub reconnect_base_ms: u64,
+    pub reconnect_max_ms: u64,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct LoggingConfig {
+    pub level: String,
+    pub format: String,
+    pub packet_trace: bool,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    pub bind_address: String,
+    pub bind_port: u16,
+}
+```
+
+#### Go contract example
+
+```go
+type Config struct {
+    Proxy      ProxyConfig      `toml:"proxy"`
+    Companion  CompanionConfig  `toml:"companion"`
+    Auth       AuthConfig       `toml:"auth"`
+    Protocol   ProtocolConfig   `toml:"protocol"`
+    DNS        DnsConfig        `toml:"dns"`
+    Connection ConnectionConfig `toml:"connection"`
+    Logging    LoggingConfig    `toml:"logging"`
+    Metrics    MetricsConfig    `toml:"metrics"`
+}
+
+type ProxyConfig struct {
+    ListenAddress     string `toml:"listen_address"`
+    ListenPort        int    `toml:"listen_port"`
+    HttpConnectEnabled bool   `toml:"http_connect_enabled"`
+    MaxClients        int    `toml:"max_clients"`
+}
+
+type CompanionConfig struct {
+    Address   string `toml:"address"`
+    Port      int    `toml:"port"`
+    Transport string `toml:"transport"`
+}
+
+type AuthConfig struct {
+    Mode     string `toml:"mode"`
+    Token    string `toml:"token"`
+    CertPath string `toml:"cert_path"`
+    KeyPath  string `toml:"key_path"`
+}
+
+type ProtocolConfig struct {
+    Version              int    `toml:"version"`
+    Compression          string `toml:"compression"`
+    MaxConcurrentStreams int    `toml:"max_concurrent_streams"`
+}
+
+type DnsConfig struct {
+    Mode           string `toml:"mode"`
+    RemoteProvider string `toml:"remote_provider"`
+}
+
+type ConnectionConfig struct {
+    HeartbeatIntervalMs uint64 `toml:"heartbeat_interval_ms"`
+    KeepaliveIntervalMs uint64 `toml:"keepalive_interval_ms"`
+    ConnectTimeoutMs    uint64 `toml:"connect_timeout_ms"`
+    ReconnectBaseMs     uint64 `toml:"reconnect_base_ms"`
+    ReconnectMaxMs      uint64 `toml:"reconnect_max_ms"`
+}
+
+type LoggingConfig struct {
+    Level       string `toml:"level"`
+    Format      string `toml:"format"`
+    PacketTrace bool   `toml:"packet_trace"`
+}
+
+type MetricsConfig struct {
+    Enabled     bool   `toml:"enabled"`
+    BindAddress string `toml:"bind_address"`
+    BindPort    int    `toml:"bind_port"`
+}
+```
+
+This contract should be the authoritative mapping for config validation, default values, and CLI / env binding.
+
+### 11.2 CLI Override Format
+
+CLI flags use dashed names corresponding to the canonical TOML keys, with section prefixes and nested keys separated by dots.
+
+Examples:
+
+- `--proxy.listen-address 127.0.0.1`
+- `--proxy.listen-port 1080`
+- `--companion.address remote-host`
+- `--companion.port 443`
+- `--auth.mode token`
+- `--auth.token your-token-here`
+- `--dns.mode remote`
+- `--connection.heartbeat-interval-ms 30000`
+- `--logging.level debug`
+
+### 11.3 Precedence Rules
+
+1. CLI flags
+2. Environment variables (optional)
+3. Config file
+4. Built-in defaults
+
+### 11.4 Units and Structure
+
+- Timeouts and intervals are specified in milliseconds.
+- Ports are numeric.
+- Addresses are strings.
+- Boolean values use `true`/`false`.
+
+### 11.5 Aliases and Legacy Keys
+
+The canonical schema is authoritative. Legacy keys such as `proxy.listen`, `companion.endpoint`, or `auth.token` are not part of the source of truth unless explicitly added as compatibility aliases in implementation.
+
+### 11.6 Default Config Path
+
 - `~/.config/net-gateway/config.toml`
-
-Example schema:
-- `proxy.listen = "127.0.0.1:1080"`
-- `companion.endpoint = "remote-host:443"`
-- `auth.token = "..."`
+- Optional override: `--config /path/to/config.toml`
 
 ---
 
